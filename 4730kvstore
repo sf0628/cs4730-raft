@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import random
+import select
+import signal
+import socket
+import sys
+import time
+
+BROADCAST = "FFFF"
+
+FOLLOWER = "follower"
+CANDIDATE = "candidate"
+LEADER = "leader"
+
+HEARTBEAT_INTERVAL = 0.10      # leader sends append_entries at least this often
+ELECTION_TIMEOUT_MIN = 0.30    # election timeout is random in [MIN, MAX]
+ELECTION_TIMEOUT_MAX = 0.60
+SELECT_TIMEOUT = 0.01          # how long one loop iteration waits for packets
+
+MAX_ENTRIES_PER_MSG = 50
+
+DEBUG = bool(os.environ.get("RAFT_DEBUG"))
+
+
+class Replica:
+    """One Raft replica and its copy of the key-value store."""
+
+    def __init__(self, port, my_id, others):
+        self.port = port
+        self.id = my_id
+        self.others = others
+        self.cluster_size = len(others) + 1
+        self.majority = self.cluster_size // 2 + 1      # 3 of 5
+
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.socket.bind(("localhost", 0))
+        self.socket.setblocking(False)
+
+        self.current_term = 0
+        self.voted_for = None
+        # log[0] is a sentinel so real entries start at index 1. An entry is
+        # {"index", "term", "key", "value", "client", "MID"}; a no-op has only
+        # index and term.
+        self.log = [{"index": 0, "term": 0}]
+        self.log_mids = set()            # MID of every put currently in the log
+
+        self.commit_index = 0
+        self.last_applied = 0
+        self.kv = {}                     # the dictionary (state machine)
+        self.role = FOLLOWER
+        self.leader = BROADCAST          # who we believe the leader is
+        self.votes = set()               # votes received while a candidate
+        self.election_deadline = 0.0
+        self.reset_election_timer()
+
+        self.next_index = {}             # peer -> next log index to send it
+        self.match_index = {}            # peer -> highest index known on it
+        self.last_sent = {}              # peer -> time of last append_entries
+        self.last_response = {}          # peer -> time of last append_response
+        self.new_entries = False         # puts logged this round, not yet sent
+
+        # MID -> client id, for puts *this* replica accepted and must answer.
+        self.pending = {}
+        # Requests that arrived while no leader was known (queued, not failed).
+        self.held = []
+        # gets a new leader delays until it has committed an entry in its own term.
+        self.waiting_reads = []
+
+        # Debug-only bookkeeping for the safety assertions.
+        self.prev_term = 0
+        self.prev_commit = 0
+        if DEBUG:
+            signal.signal(signal.SIGTERM, self.dump_and_exit)
+
+        self.send({"dst": BROADCAST, "type": "hello"})
+        self.log_debug("starting up")
+
+
+    def log_debug(self, text):
+        """Print a timestamped debug line to stderr when RAFT_DEBUG is set."""
+        if DEBUG:
+            print("%.3f %s [%s t%d] %s" % (time.time() % 1000, self.id, self.role,
+                                           self.current_term, text),
+                  file=sys.stderr, flush=True)
+
+    def send(self, message):
+        """Send a message, filling in src and leader, which every message needs."""
+        message["src"] = self.id
+        message["leader"] = self.leader
+        self.socket.sendto(json.dumps(message).encode("utf-8"), ("localhost", self.port))
+
+    def reply_client(self, client, mid, msg_type, **extra):
+        """Answer a client request with ok, fail, or redirect."""
+        reply = {"dst": client, "type": msg_type, "MID": mid}
+        reply.update(extra)
+        self.send(reply)
+
+    def last_log_index(self):
+        return len(self.log) - 1
+
+    def last_log_term(self):
+        return self.log[-1]["term"]
+
+    def reset_election_timer(self):
+        self.election_deadline = time.time() + random.uniform(
+            ELECTION_TIMEOUT_MIN, ELECTION_TIMEOUT_MAX)
+
+    def check_invariants(self):
+        """Debug-only safety checks from design.md's testing section."""
+        assert self.current_term >= self.prev_term, "term decreased"
+        assert self.commit_index >= self.prev_commit, "commit_index decreased"
+        assert self.commit_index <= self.last_log_index(), "commit past log end"
+        mids = [e["MID"] for e in self.log if "MID" in e]
+        assert len(mids) == len(set(mids)), "a MID appears twice in the log"
+        self.prev_term = self.current_term
+        self.prev_commit = self.commit_index
+
+    def dump_and_exit(self, signum, frame):
+        """On shutdown in debug mode, print the log and dictionary so runs can
+        be compared across replicas."""
+        print("%s FINAL term=%d commit=%d log=%s kv=%s" % (
+            self.id, self.current_term, self.commit_index,
+            [(e["index"], e["term"], e.get("key")) for e in self.log[1:]],
+            self.kv), file=sys.stderr, flush=True)
+        sys.exit(0)
+
+
+    def run(self):
+        while True:
+            ready, _, _ = select.select([self.socket], [], [], SELECT_TIMEOUT)
+            if ready:
+                while True:
+                    try:
+                        data, _ = self.socket.recvfrom(65535)
+                    except (BlockingIOError, InterruptedError):
+                        break
+                    try:
+                        msg = json.loads(data.decode("utf-8"))
+                    except ValueError:
+                        continue
+                    self.handle_message(msg)
+
+            # every put read this round goes out in one
+            # append_entries per follower.
+            if self.role == LEADER and self.new_entries:
+                for peer in self.others:
+                    self.send_append(peer)
+            self.new_entries = False
+
+            self.tick()
+            if DEBUG:
+                self.check_invariants()
+
+    def tick(self):
+        """Timer-driven work."""
+        now = time.time()
+        if self.role == LEADER:
+            if not self.has_quorum(now):
+                self.log_debug("no append_response from a majority, stepping down")
+                self.become_follower(self.current_term)
+                return
+            # Heartbeat to anyone we've been silent to for HEARTBEAT_INTERVAL.
+            # It carries whatever entries that follower is still missing, so
+            # this is also how dropped append_entries get resent.
+            for peer in self.others:
+                if now - self.last_sent[peer] >= HEARTBEAT_INTERVAL:
+                    self.send_append(peer)
+        elif now >= self.election_deadline:
+            self.start_election()
+
+    def handle_message(self, msg):
+        """Dispatch one incoming message by type."""
+        mtype = msg.get("type")
+        if mtype in ("get", "put"):
+            self.handle_client(msg)
+            return
+
+        # Any message with a higher term makes us a follower in that term.
+        term = msg.get("term")
+        if term is None:
+            return
+        if term > self.current_term:
+            self.become_follower(term)
+
+        if mtype == "request_vote":
+            self.handle_request_vote(msg)
+        elif mtype == "vote":
+            self.handle_vote(msg)
+        elif mtype == "append_entries":
+            self.handle_append_entries(msg)
+        elif mtype == "append_response":
+            self.handle_append_response(msg)
+
+    def become_follower(self, term):
+        """Become a follower in `term`, copying the term if it is newer."""
+        if term > self.current_term:
+            self.log_debug("saw term %d, becoming follower" % term)
+            self.current_term = term
+            self.voted_for = None
+            self.leader = BROADCAST
+        if self.role == LEADER:
+            self.log_debug("stepping down")
+            self.leader = BROADCAST
+            # gets we were delaying get queued until a leader is known. Pending
+            # puts stay in self.pending: if their entry still commits we learn
+            # it from the next leader and answer ok; if it is overwritten we
+            # answer redirect (see truncate_log).
+            self.held.extend(self.waiting_reads)
+            self.waiting_reads = []
+        self.role = FOLLOWER
+        self.reset_election_timer()
+
+    def start_election(self):
+        """Timer ran out: become a candidate and ask everyone for votes."""
+        self.current_term += 1
+        self.role = CANDIDATE
+        self.voted_for = self.id
+        self.votes = {self.id}
+        self.leader = BROADCAST
+        self.reset_election_timer()
+        self.log_debug("starting election")
+        # The only multicast message we send: a candidate needs every vote.
+        self.send({
+            "dst": BROADCAST,
+            "type": "request_vote",
+            "term": self.current_term,
+            "last_log_index": self.last_log_index(),
+            "last_log_term": self.last_log_term(),
+        })
+
+    def become_leader(self):
+        """Won a majority of votes: take over as leader for this term."""
+        self.role = LEADER
+        self.leader = self.id
+        self.log_debug("became leader")
+        now = time.time()
+        for peer in self.others:
+            self.next_index[peer] = len(self.log)
+            self.match_index[peer] = 0
+            self.last_sent[peer] = 0.0
+            self.last_response[peer] = now      # grace period for has_quorum
+        # A no-op entry in our own term. Once a majority stores it, it commits,
+        # and so does every older entry before it (Raft 5.4.2).
+        self.append_to_log({"term": self.current_term})
+        for peer in self.others:
+            self.send_append(peer)
+        self.flush_held()
+
+    def has_quorum(self, now):
+        """True if a majority (counting ourselves) sent us an append_response
+        within one election timeout. Without that, a new leader may exist on
+        the other side of a partition."""
+        recent = 1 + sum(1 for p in self.others
+                         if now - self.last_response[p] < ELECTION_TIMEOUT_MIN)
+        return recent >= self.majority
+
+    def handle_request_vote(self, msg):
+        """Grant a vote if we have not voted for anyone else this term and the
+        candidate's log is at least as up to date as ours (Raft 5.4.1)."""
+        candidate = msg["src"]
+        up_to_date = (msg["last_log_term"], msg["last_log_index"]) >= \
+                     (self.last_log_term(), self.last_log_index())
+        granted = (msg["term"] == self.current_term
+                   and self.voted_for in (None, candidate)
+                   and up_to_date)
+        if granted:
+            self.voted_for = candidate
+            self.reset_election_timer()
+        self.log_debug("vote for %s: %s" % (candidate, granted))
+        self.send({"dst": candidate, "type": "vote",
+                   "term": self.current_term, "vote_granted": granted})
+
+    def handle_vote(self, msg):
+        if self.role != CANDIDATE or msg["term"] != self.current_term:
+            return
+        if msg["vote_granted"]:
+            self.votes.add(msg["src"])
+            if len(self.votes) >= self.majority:
+                self.become_leader()
+
+    def append_to_log(self, entry):
+        entry["index"] = len(self.log)
+        self.log.append(entry)
+        if "MID" in entry:
+            self.log_mids.add(entry["MID"])
+
+    def send_append(self, peer):
+        """Send `peer` one append_entries holding every entry it is missing (up
+        to MAX_ENTRIES_PER_MSG). With nothing missing this is a heartbeat."""
+        nxt = self.next_index[peer]
+        prev = nxt - 1
+        self.send({
+            "dst": peer,
+            "type": "append_entries",
+            "term": self.current_term,
+            "prev_log_index": prev,
+            "prev_log_term": self.log[prev]["term"],
+            "entries": self.log[nxt:nxt + MAX_ENTRIES_PER_MSG],
+            "leader_commit": self.commit_index,
+        })
+        self.last_sent[peer] = time.time()
+
+    def handle_append_entries(self, msg):
+        """Follower side: check the previous entry matches, append, commit."""
+        response = {"dst": msg["src"], "type": "append_response",
+                    "term": self.current_term}
+        if msg["term"] < self.current_term:
+            # stale leader
+            response.update(success=False, match_index=0)
+            self.send(response)
+            return
+
+        # There is a valid leader for our term.
+        if self.role != FOLLOWER:
+            self.become_follower(msg["term"])
+        self.reset_election_timer()
+        if self.leader != msg["src"]:
+            self.leader = msg["src"]
+            self.flush_held()
+
+        prev = msg["prev_log_index"]
+        if prev > self.last_log_index() or self.log[prev]["term"] != msg["prev_log_term"]:
+            # Our logs disagree at prev. On failure, match_index tells the leader
+            # where to back up to: the end of our log if it is shorter, otherwise
+            # one entry earlier than it tried.
+            response.update(success=False,
+                            match_index=min(self.last_log_index(), prev - 1))
+            self.send(response)
+            return
+
+        # Append the new entries. Only overwrite on a conflict, so a
+        # delayed or duplicate append_entries can never remove entries.
+        index = prev
+        for entry in msg["entries"]:
+            index += 1
+            if index <= self.last_log_index():
+                if self.log[index]["term"] == entry["term"]:
+                    continue
+                self.truncate_log(index)
+            self.append_to_log(entry)
+
+        if msg["leader_commit"] > self.commit_index:
+            self.commit_index = min(msg["leader_commit"], index)
+            self.log_debug("commit_index -> %d" % self.commit_index)
+            self.apply_committed()
+
+        response.update(success=True, match_index=index)
+        self.send(response)
+
+    def truncate_log(self, index):
+        """Remove log[index:]. A put we accepted whose entry is removed will
+        never commit, so tell its client to retry with the current leader."""
+        assert index > self.commit_index, "truncating a committed entry"
+        self.log_debug("truncating log from %d" % index)
+        for entry in self.log[index:]:
+            mid = entry.get("MID")
+            if mid is None:
+                continue
+            self.log_mids.discard(mid)
+            if mid in self.pending:
+                self.reply_client(self.pending.pop(mid), mid, "redirect")
+        del self.log[index:]
+
+    def handle_append_response(self, msg):
+        """Leader side: track follower progress and advance the commit index."""
+        if self.role != LEADER or msg["term"] != self.current_term:
+            return
+        peer = msg["src"]
+        self.last_response[peer] = time.time()
+        if msg["success"]:
+            if msg["match_index"] > self.match_index[peer]:
+                self.match_index[peer] = msg["match_index"]
+            self.next_index[peer] = max(self.next_index[peer], self.match_index[peer] + 1)
+            self.advance_commit()
+            # if more than MAX_ENTRIES_PER_MSG behind keep sending right away.
+            if self.next_index[peer] <= self.last_log_index():
+                self.send_append(peer)
+        else:
+            # Back up and resend from an earlier index, but never behind what
+            # we already know the follower has.
+            self.next_index[peer] = max(self.match_index[peer] + 1,
+                                        min(self.next_index[peer] - 1,
+                                            msg["match_index"] + 1))
+            self.send_append(peer)
+
+    def advance_commit(self):
+        """Commit the highest entry stored on a majority, but only if it is
+        from our own term (Raft 5.4.2); older entries commit along with it."""
+        for n in range(self.last_log_index(), self.commit_index, -1):
+            if self.log[n]["term"] != self.current_term:
+                break
+            count = 1 + sum(1 for p in self.others if self.match_index[p] >= n)
+            if count >= self.majority:
+                self.commit_index = n
+                self.log_debug("commit_index -> %d" % n)
+                self.apply_committed()
+                break
+
+    def apply_committed(self):
+        """Apply committed entries to the dictionary in order, answering ok to
+        any client whose put this replica accepted."""
+        while self.last_applied < self.commit_index:
+            self.last_applied += 1
+            entry = self.log[self.last_applied]
+            if "key" in entry:
+                self.kv[entry["key"]] = entry["value"]
+            mid = entry.get("MID")
+            if mid in self.pending:
+                self.reply_client(self.pending.pop(mid), mid, "ok")
+        if self.role == LEADER and self.waiting_reads and self.can_serve_reads():
+            reads, self.waiting_reads = self.waiting_reads, []
+            for request in reads:
+                self.handle_client(request)
+
+    def can_serve_reads(self):
+        """A new leader answers gets only after committing an entry from its
+        own term; until then its dictionary may be missing committed writes."""
+        return self.log[self.commit_index]["term"] == self.current_term
+
+    def handle_client(self, msg):
+        """Handle a get or put from a client (design.md, "Handling Client Requests")."""
+        client, mid = msg["src"], msg["MID"]
+        if self.role == LEADER:
+            if msg["type"] == "get":
+                if not self.has_quorum(time.time()):
+                    # Possibly cut off from a newer leader: don't risk a stale read.
+                    self.reply_client(client, mid, "fail")
+                    self.become_follower(self.current_term)
+                elif self.can_serve_reads():
+                    self.reply_client(client, mid, "ok", value=self.kv.get(msg["key"], ""))
+                else:
+                    self.waiting_reads.append(msg)
+            elif mid in self.log_mids:
+                # A retried put we already logged: don't append it again. If it is
+                # still waiting to commit we answer once when it does; otherwise
+                # it was already answered, so ignore it.
+                pass
+            else:
+                self.append_to_log({"term": self.current_term, "key": msg["key"],
+                                    "value": msg["value"], "client": client, "MID": mid})
+                self.pending[mid] = client
+                self.new_entries = True         # sent at the end of this round
+        elif self.leader != BROADCAST:
+            self.reply_client(client, mid, "redirect")
+        else:
+            # Election in progress, no leader known: queue rather than fail.
+            self.held.append(msg)
+
+    def flush_held(self):
+        """Once a leader is known, handle requests queued during the election."""
+        held, self.held = self.held, []
+        for request in held:
+            self.handle_client(request)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="run a key-value store")
+    parser.add_argument("port", type=int, help="Port number to communicate")
+    parser.add_argument("id", type=str, help="ID of this replica")
+    parser.add_argument("others", metavar="others", type=str, nargs="+",
+                        help="IDs of other replicas")
+    args = parser.parse_args()
+    replica = Replica(args.port, args.id, args.others)
+    replica.run()
