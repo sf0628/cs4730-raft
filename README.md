@@ -1,9 +1,7 @@
 # Project 4: Raft
 
 Team members:
-- Sophia Fu 
-- Saumya Suripeddi
-- Xueyi Tang
+- Sophia Fu
 
 ## High-Level Approach
 
@@ -12,15 +10,16 @@ event-driven loop. One iteration of the loop is one round:
 
 1. Call `select()` on the replica's UDP socket with a 10 ms timeout.
 2. Read and handle every message that has arrived.
-3. If the replica is the leader and logged new puts this round, send one
-   `append_entries` per follower with everything that follower is missing.
+3. If the replica is the leader, send at most one `append_entries` per
+   follower, and only to followers that have an entry not yet sent to them.
+   The message carries everything that follower is still missing.
 4. Check timers: start an election, send heartbeats, or step down after losing
    the majority.
 
 Replicas take one of three roles: follower, candidate, leader.
 
 - Elections: A follower whose election timer runs out (a
-  random value between 300 and 600 ms) becomes a candidate. It increments its
+  random value between 450 and 900 ms) becomes a candidate. It increments its
   term and multicasts `request_vote`. It becomes leader once a majority (3 of
   5) grants its vote. Any message with a higher term turns the receiver into a
   follower in that term.
@@ -30,7 +29,8 @@ Replicas take one of three roles: follower, candidate, leader.
   commits once a majority stores it. The leader then applies it to its
   dictionary and replies `ok` to the client. Every `append_entries` carries
   `leader_commit`, so followers learn about commits from the next message. An
-  empty `append_entries` is the heartbeat, sent every 100 ms.
+  empty `append_entries` is the heartbeat, sent to a follower that has not
+  heard from the leader for 150 ms.
 - Safety: A replica grants its vote only to a
   candidate whose log is at least as up to date as its own. A leader commits
   by counting replicas only for entries from its current term.
@@ -73,13 +73,27 @@ Custom messages (each also carries `src`, `dst`, `leader`, and `type`):
    its log is shorter, otherwise one entry earlier. The leader can then skip
    straight past a short log instead of backing up one entry per round trip.
 6. **Step-down timing.** A leader steps down if it has not received an
-   `append_response` from a majority within 300 ms (the shortest election
+   `append_response` from a majority within 450 ms (the shortest election
    timeout). A get that arrives at a leader in that state gets `fail`. This is
    when a new leader could first exist on the other side of a partition.
 7. **Message size.** One `append_entries` carries at most 50 entries, so a
    follower that is far behind after a partition never receives a UDP packet
-   larger than 64 KB. If more remain, the leader sends the next group as soon
-   as the follower responds.
+   larger than 64 KB. If more remain, the leader sends the next group in the
+   round the follower's response arrives.
+8. **Fewer messages between replicas.** The design sent a new
+   `append_entries` whenever there were new puts, and again whenever a
+   follower that was still behind responded. Under a steady stream of puts
+   these overlapped: one follower could get several messages per round, each
+   repeating entries already on their way. The leader now records the last
+   index it sent to each follower and sends at most one `append_entries` per
+   follower per round, only when there is an entry that follower has not been
+   sent. Lost messages are still covered by the heartbeat, which resends
+   everything the follower has not acknowledged. Once a full group of 50
+   entries is unacknowledged, the leader waits for a response before sending
+   more, so a crashed follower receives only heartbeats. We also raised the heartbeat
+   interval from 100 to 150 ms and the election timeout from 300–600 to
+   450–900 ms, because heartbeats and their responses were about 40% of all
+   messages in simple-2.
 
 
 ## Challenges
@@ -89,13 +103,23 @@ Custom messages (each also carries `src`, `dst`, `leader`, and `type`):
   this, a leader serves gets only while it has heard from a majority within
   one election timeout.
 - Keeping pending puts correct across leader changes. Deciding who
-  answers a put whose leader steps down was the subtlest part (see change 2
-  above).
+  answers a put whose leader steps down was the subtlest part.
 - Delayed and duplicate messages. On a lossy network an old
   `append_entries` can arrive after a newer one. Followers therefore remove
   log entries only when there is a real term conflict, never just because a
   message is shorter than their log.
-
+- Message count. Our first version used 5,000–7,700 messages in the write-heavy
+  tests, above the 5,000 limit. Counting messages by type showed two causes:
+  the leader resending entries that were already on their way to a follower,
+  and heartbeats with their responses. Change 8 above fixes both. In simple-2
+  it brought the count from 7,667 to 3,300–3,900, and every test is now under
+  its full-credit message limit. A first version of the fix kept sending to a
+  crashed follower every round once it was more than 50 entries behind, which
+  pushed crash-2 to 6,000 messages, so the leader now waits for a response
+  after a full group. Longer timeouts mean a crashed leader is noticed later,
+  so we kept the increase small. Median latency in the write-heavy tests is
+  still around 4–7 ms, close to the 5 ms full-credit line, and varies from run
+  to run.
 
 ## Good Properties of the Design
 
@@ -113,10 +137,11 @@ Custom messages (each also carries `src`, `dst`, `leader`, and `type`):
   known. Followers redirect to the leader they know, and every message carries
   the current leader.
 - Heartbeats carry any entries a follower is missing,
-  so a dropped `append_entries` is resent within 100 ms. Followers whose logs
+  so a dropped `append_entries` is resent within 150 ms. Followers whose logs
   have diverged are caught up quickly through the `match_index` hint.
 - All puts read in one loop iteration go out in a
-  single `append_entries` per follower, with no artificial waiting.
+  single `append_entries` per follower, with no artificial waiting, and a
+  follower never gets a second message for entries already sent to it.
 
 ## Testing
 
@@ -127,6 +152,10 @@ We ran the simulator after each step.
   incorrect gets, 0 duplicate responses, and 0 failed gets or puts. The only
   unanswered requests were 1–3 puts in crash-3 and crash-4. Those were puts
   held by a leader at the moment it was killed, which it could not answer.
+- We ran all 17 configs with `./run all` before and after the
+  message-count changes. All 17 passed both times. After the changes every
+  test was under its full-credit message limit, down from none before, with
+  no new duplicate responses and failure counts still under their limits.
 - For crash and partition configs we ran with
   `RAFT_DEBUG=1 ./run configs/<test>.json` and followed the logs to check that
   a new leader appears within a few hundred ms of a kill, and that a
