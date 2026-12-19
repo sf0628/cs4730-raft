@@ -18,6 +18,11 @@ LEADER = "leader"
 HEARTBEAT_INTERVAL = 0.15      # leader sends append_entries at least this often
 ELECTION_TIMEOUT_MIN = 0.45    # election timeout is random in [MIN, MAX]
 ELECTION_TIMEOUT_MAX = 0.90
+# A leader serves gets only while a majority answered it within LEASE. This
+# is shorter than ELECTION_TIMEOUT_MIN, the time a follower refuses to vote
+# after hearing from the leader, so the lease always ends before any replica
+# that counted toward it can help elect a new leader.
+LEASE = ELECTION_TIMEOUT_MIN - 0.05
 SELECT_TIMEOUT = 0.01          # how long one loop iteration waits for packets
 
 MAX_ENTRIES_PER_MSG = 50
@@ -61,9 +66,14 @@ class Replica:
         self.last_sent = {}              # peer -> time of last append_entries
         self.sent_upto = {}              # peer -> last index in the latest append_entries
         self.last_response = {}          # peer -> time of last append_response
+        self.last_leader_contact = 0.0   # when we last accepted an append_entries
 
-        # MID -> client id, for puts *this* replica accepted and must answer.
+        # MID -> client id, for puts *this* replica accepted. Used to answer
+        # redirect if the entry is removed from our log.
         self.pending = {}
+        # As leader we answer ok for every entry from this index on when it
+        # commits: these are exactly the entries we commit ourselves.
+        self.answer_from = 1
         # Requests that arrived while no leader was known (queued, not failed).
         self.held = []
         # gets a new leader delays until it has committed an entry in its own term.
@@ -188,6 +198,12 @@ class Replica:
         term = msg.get("term")
         if term is None:
             return
+        if mtype == "request_vote" and self.leader_is_alive():
+            # We heard from a working leader recently, so ignore the request
+            # entirely: no vote and no term change. Otherwise a leader still
+            # serving gets under its lease could be replaced without knowing.
+            self.log_debug("ignoring request_vote from %s, leader is alive" % msg["src"])
+            return
         if term > self.current_term:
             self.become_follower(term)
 
@@ -211,8 +227,8 @@ class Replica:
             self.log_debug("stepping down")
             self.leader = BROADCAST
             # gets we were delaying get queued until a leader is known. Pending
-            # puts stay in self.pending: if their entry still commits we learn
-            # it from the next leader and answer ok; if it is overwritten we
+            # puts stay in self.pending: if their entry still commits, the
+            # leader that commits it answers ok; if it is overwritten we
             # answer redirect (see truncate_log).
             self.held.extend(self.waiting_reads)
             self.waiting_reads = []
@@ -241,6 +257,7 @@ class Replica:
         """Won a majority of votes: take over as leader for this term."""
         self.role = LEADER
         self.leader = self.id
+        self.answer_from = self.commit_index + 1
         self.log_debug("became leader")
         now = time.time()
         for peer in self.others:
@@ -255,12 +272,20 @@ class Replica:
             self.send_append(peer)
         self.flush_held()
 
+    def leader_is_alive(self):
+        """True if we are a leader that still holds its lease, or a follower
+        that heard from a leader within the shortest election timeout."""
+        now = time.time()
+        if self.role == LEADER:
+            return self.has_quorum(now)
+        return now - self.last_leader_contact < ELECTION_TIMEOUT_MIN
+
     def has_quorum(self, now):
         """True if a majority (counting ourselves) sent us an append_response
         within one election timeout. Without that, a new leader may exist on
         the other side of a partition."""
         recent = 1 + sum(1 for p in self.others
-                         if now - self.last_response[p] < ELECTION_TIMEOUT_MIN)
+                         if now - self.last_response[p] < LEASE)
         return recent >= self.majority
 
     def handle_request_vote(self, msg):
@@ -325,6 +350,7 @@ class Replica:
         if self.role != FOLLOWER:
             self.become_follower(msg["term"])
         self.reset_election_timer()
+        self.last_leader_contact = time.time()
         if self.leader != msg["src"]:
             self.leader = msg["src"]
             self.flush_held()
@@ -408,16 +434,22 @@ class Replica:
                 break
 
     def apply_committed(self):
-        """Apply committed entries to the dictionary in order, answering ok to
-        any client whose put this replica accepted."""
+        """Apply committed entries to the dictionary in order. As leader,
+        answer ok for each put we committed (see answer_from)."""
         while self.last_applied < self.commit_index:
             self.last_applied += 1
             entry = self.log[self.last_applied]
             if "key" in entry:
                 self.kv[entry["key"]] = entry["value"]
             mid = entry.get("MID")
-            if mid in self.pending:
-                self.reply_client(self.pending.pop(mid), mid, "ok")
+            if mid is None:
+                continue
+            self.pending.pop(mid, None)
+            # The leader that commits an entry answers it, even if a previous
+            # leader accepted the put. That leader may have crashed, and if no
+            # one answered, the client would not know the value had changed.
+            if self.role == LEADER and entry["index"] >= self.answer_from:
+                self.reply_client(entry["client"], mid, "ok")
         if self.role == LEADER and self.waiting_reads and self.can_serve_reads():
             reads, self.waiting_reads = self.waiting_reads, []
             for request in reads:

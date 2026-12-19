@@ -52,15 +52,21 @@ Custom messages (each also carries `src`, `dst`, `leader`, and `type`):
    never times out on its own, so a queued request redirected a few hundred
    milliseconds later costs nothing. Once the replica learns who the leader
    is, it handles everything in the queue.
-2. **A leader that steps down still answers its own pending puts.** The design
-   said only the leader replies to clients. We found that a leader can accept
-   a put and step down before the put commits. If no one answered, the client
-   would never get a reply. If the old leader replied `redirect` and the entry
-   committed anyway, the client's view of the key would be out of date. So
-   each replica answers exactly the puts it accepted. It replies `ok` when the
-   entry commits, even if it is now a follower. It replies `redirect` if the
+2. **The leader that commits a put answers it.** The design said only the
+   leader replies to clients. We found that a leader can accept a put and
+   step down or crash before the put commits. If no one answered, the client
+   would never learn the key had changed, and its next get would look wrong.
+   If the old leader replied `redirect` and the entry committed anyway, the
+   client's view of the key would also be out of date. So the leader that
+   advances the commit index past an entry replies `ok` for it, even if an
+   earlier leader accepted the put (each entry stores the client and MID). A
+   new leader does this for every entry after the commit index it had when it
+   was elected. The replica that accepted a put replies `redirect` if the
    entry is removed from its log by a conflicting entry from a newer leader.
-   Each MID still gets exactly one reply.
+   One case can produce a duplicate reply: a leader commits a put, replies,
+   and crashes before followers learn of the commit, so the next leader
+   commits and answers it again. We accept this. A duplicate costs a little
+   on the performance score, while a missing reply leads to a failed get.
 3. **No-op entry on election.** A new leader immediately appends an empty
    entry in its own term. Once a majority stores it, it commits along with
    every older entry. This is how the commit rule from Section 5.4.2 takes
@@ -72,10 +78,18 @@ Custom messages (each also carries `src`, `dst`, `leader`, and `type`):
    `match_index` to tell the leader where to back up to: the end of its log if
    its log is shorter, otherwise one entry earlier. The leader can then skip
    straight past a short log instead of backing up one entry per round trip.
-6. **Step-down timing.** A leader steps down if it has not received an
-   `append_response` from a majority within 450 ms (the shortest election
-   timeout). A get that arrives at a leader in that state gets `fail`. This is
-   when a new leader could first exist on the other side of a partition.
+6. **Step-down timing and leader lease.** A leader steps down if it has not
+   received an `append_response` from a majority within 400 ms, its lease. A
+   get that arrives at a leader in that state gets `fail`. The design relied
+   on election timing alone to guarantee no new leader existed during the
+   lease, and that was not enough: a follower that had just answered the
+   leader could still vote right away for a candidate whose own timer had run
+   out. Now a follower that accepted an `append_entries` within the last
+   450 ms (the shortest election timeout), or a leader that still holds its
+   lease, ignores `request_vote` completely: no vote and no term change. The
+   lease is 50 ms shorter than that, so it always ends before any replica that
+   counted toward it can help elect someone else, even allowing for message
+   delay.
 7. **Message size.** One `append_entries` carries at most 50 entries, so a
    follower that is far behind after a partition never receives a UDP packet
    larger than 64 KB. If more remain, the leader sends the next group in the
@@ -101,9 +115,21 @@ Custom messages (each also carries `src`, `dst`, `leader`, and `type`):
   `part_hard` partition still believes it is leader. It can still receive
   gets, and its dictionary may be older than the new leader's. Because of
   this, a leader serves gets only while it has heard from a majority within
-  one election timeout.
+  its lease. Our first version of the lease had a race. A grading run caught
+  one incorrect get in a partition test. The most likely cause is that a
+  leader answered a get from its old dictionary after another side had
+  already elected a new leader and committed a newer value. Followers could vote immediately
+  after answering the old leader, and the lease was as long as the shortest
+  election timeout, so the two could overlap by a few milliseconds. Change 6
+  closes this by having followers refuse votes while their leader is alive,
+  and by making the lease shorter than that refusal window.
 - Keeping pending puts correct across leader changes. Deciding who
-  answers a put whose leader steps down was the subtlest part.
+  answers a put whose leader steps down was the subtlest part. Our first
+  version had only the accepting replica answer. When that replica was a
+  leader that crashed after replicating a put but before committing it, the
+  next leader committed the put and nobody answered. The client still
+  expected the old value, so its next get counted as incorrect (seen in
+  advanced-3). Change 2 now has the committing leader answer.
 - Delayed and duplicate messages. On a lossy network an old
   `append_entries` can arrive after a newer one. Followers therefore remove
   log entries only when there is a real term conflict, never just because a
@@ -130,9 +156,11 @@ Custom messages (each also carries `src`, `dst`, `leader`, and `type`):
 - Committed entries are never overwritten, and there is
   an assertion that a follower never removes a committed entry.
 - A leader answers gets only after committing an entry in its term and
-  while a majority has recently responded to it so no stale reads.
-- Exactly one reply per request. Pending puts are tracked by MID. A
-  retried put whose MID is already in the log is not appended again.
+  while a majority has recently responded to it. Those followers refuse to
+  vote for anyone else until after the lease ends, so no stale reads.
+- One reply per request, except the rare duplicate described in change 2.
+  Pending puts are tracked by MID. A retried put whose MID is already in the
+  log is not appended again.
 - Few client failures. Requests are queued, not failed, while no leader is
   known. Followers redirect to the leader they know, and every message carries
   the current leader.
@@ -155,7 +183,14 @@ We ran the simulator after each step.
 - We ran all 17 configs with `./run all` before and after the
   message-count changes. All 17 passed both times. After the changes every
   test was under its full-credit message limit, down from none before, with
-  no new duplicate responses and failure counts still under their limits.
+  failure counts still under their limits.
+- A grading run and one of our own runs of advanced-3 each returned an
+  incorrect get. Neither showed up in other runs, so after fixing them
+  (changes 2 and 6) we ran the partition, crash and advanced configs several
+  times in parallel to put the replicas under load, then ran `./run all`
+  again. All 17 passed with no incorrect gets. The two leader-failure crash
+  tests now get partial credit on duplicates (2 each) because of the trade
+  described in change 2.
 - For crash and partition configs we ran with
   `RAFT_DEBUG=1 ./run configs/<test>.json` and followed the logs to check that
   a new leader appears within a few hundred ms of a kill, and that a
